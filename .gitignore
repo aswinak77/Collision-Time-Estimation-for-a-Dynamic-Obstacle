@@ -1,0 +1,14 @@
+
+build/
+
+
+node_modules/
+install/
+
+
+log/
+*.log
+
+
+dist/
+out/
