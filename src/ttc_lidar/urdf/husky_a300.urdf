@@ -703,7 +703,7 @@
   <gazebo reference="lidar3d_0_sensor_link">
     <sensor name="lidar3d_0" type="gpu_lidar">
       <pose relative_to="lidar3d_0_sensor_link">0 0 0 0 0 0</pose>
-      <topic>lidar3d_0/points</topic>
+      <topic>lidar3d_0</topic>
       <gz_frame_id>lidar3d_0_sensor_link</gz_frame_id>
       <update_rate>10</update_rate>
       <always_on>1</always_on>
