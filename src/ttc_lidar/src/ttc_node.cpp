@@ -26,32 +26,34 @@ class TtcNode : public rclcpp::Node
 public:
   TtcNode() : Node("ttc_node")
   {
+    // Input point cloud topic and estimation frequency
     cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/lidar3d_0/points");
     loop_hz_     = declare_parameter<double>("loop_hz", 100.0);
-
+  // ROI limits
     min_range_   = declare_parameter<double>("min_range", 0.5);
-    max_range_   = declare_parameter<double>("max_range", 25.0);
+    max_range_  = declare_parameter<double>("max_range", 25.0);
     corridor_y_  = declare_parameter<double>("corridor_y", 4.0);
     min_z_       = declare_parameter<double>("min_z", -0.8);
     max_z_       = declare_parameter<double>("max_z", 2.0);
-
+  // Downsampling and clustering parameters
     voxel_leaf_  = declare_parameter<double>("voxel_leaf", 0.10);
     cluster_tol_ = declare_parameter<double>("cluster_tolerance", 0.5);
     min_cluster_ = declare_parameter<int>("min_cluster_size", 10);
     max_cluster_ = declare_parameter<int>("max_cluster_size", 10000);
-
+    // TTC tracking parameters
     path_halfwidth_ = declare_parameter<double>("path_halfwidth", 1.2);
     min_closing_    = declare_parameter<double>("min_closing_speed", 0.05);
     gate_dist_      = declare_parameter<double>("track_gate", 2.0);
     ema_alpha_      = declare_parameter<double>("ema_alpha", 0.4);
 
+     // Subscribe to incoming LiDAR point clouds
     sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       cloud_topic_, rclcpp::SensorDataQoS(),
       std::bind(&TtcNode::cloudCb, this, _1));
-
+    // Publisher for RViz visualization
     marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
       "/ttc/markers", 10);
-
+    // Timer periodically runs TTC estimation
     const auto period = std::chrono::duration<double>(1.0 / loop_hz_);
     timer_ = create_wall_timer(
       std::chrono::duration_cast<std::chrono::nanoseconds>(period),
@@ -62,12 +64,13 @@ public:
   }
 
 private:
+ // Store the latest LiDAR scan received
   void cloudCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
     std::lock_guard<std::mutex> lk(mtx_);
     latest_ = msg;
   }
-
+// Measure actual estimation loop frequency
   void estimate()
   {
     ++loop_count_;
@@ -79,21 +82,21 @@ private:
       loop_count_ = 0;
       loop_t0_ = rnow;
     }
-
+// Retrieve the latest cloud
     sensor_msgs::msg::PointCloud2::SharedPtr msg;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       msg = latest_;
     }
     if (!msg) return;
-
+    // Skip if this scan was already processed
     const double stamp = rclcpp::Time(msg->header.stamp).seconds();
     if (stamp == last_stamp_) return;
-
+    // Convert ROS PointCloud2 to PCL format
     CloudT::Ptr cloud(new CloudT);
     pcl::fromROSMsg(*msg, *cloud);
     if (cloud->empty()) return;
-
+    // Crop the cloud to the Region Of Interest
     CloudT::Ptr roi = cropROI(cloud);
     if (roi->size() < static_cast<size_t>(min_cluster_)) {
       report(msg->header, false, {}, 0, 0, 0);
@@ -101,15 +104,17 @@ private:
       return;
     }
 
+    //downsampling step
     CloudT::Ptr ds(new CloudT);
     pcl::VoxelGrid<PointT> vg;
     vg.setInputCloud(roi);
     vg.setLeafSize(voxel_leaf_, voxel_leaf_, voxel_leaf_);
     vg.filter(*ds);
-
+    //KDTree
     std::vector<pcl::PointIndices> clusters;
     auto tree = std::make_shared<pcl::search::KdTree<PointT>>();
     tree->setInputCloud(ds);
+    //clustering
     pcl::EuclideanClusterExtraction<PointT> ec;
     ec.setClusterTolerance(cluster_tol_);
     ec.setMinClusterSize(min_cluster_);
@@ -124,39 +129,47 @@ private:
       return;
     }
 
+
+    //find the closest obstacle
     bool found = false;
     Eigen::Vector3f best_c(0, 0, 0);
     double best_range = std::numeric_limits<double>::max();
-
+    // Compute centroid of every cluster
     for (const auto & idx : clusters) {
       Eigen::Vector3f c(0, 0, 0);
       for (int i : idx.indices) c += ds->points[i].getVector3fMap();
+      // Compute centroid
       c /= static_cast<float>(idx.indices.size());
-
+      // Distance from robot
       const double range = std::hypot(c.x(), c.y());
+      // Check if obstacle lies inside driving corridor
       const bool in_path = std::abs(c.y()) <= path_halfwidth_ && c.x() > 0.0;
+      // Keep the closest obstacle
       if (in_path && range < best_range) {
         best_range = range;
         best_c = c;
         found = true;
       }
     }
-
+    // TTC Estimation
     bool closing = false;
     double closing_speed = 0.0, ttc = 0.0;
 
     if (found) {
       if (have_prev_) {
         const double dt = stamp - prev_stamp_;
+        // Distance between current and previous centroid
         const double assoc = (best_c - prev_c_).norm();
         if (dt > 1e-4 && assoc < gate_dist_) {
+           // Previous obstacle distance
           const double prev_range = std::hypot(prev_c_.x(), prev_c_.y());
+          // Closing speed (positive if obstacle approaches)
           double raw = (prev_range - best_range) / dt;
-          closing_speed = ema_init_ ? (ema_alpha_ * raw + (1 - ema_alpha_) * closing_speed_ema_)
-                                     : raw;
+          // Smooth speed estimate using EMA
+          closing_speed = ema_init_ ? (ema_alpha_ * raw + (1 - ema_alpha_) * closing_speed_ema_) : raw;
           closing_speed_ema_ = closing_speed;
           ema_init_ = true;
-
+          // Compute TTC only if approaching faster than threshold
           if (closing_speed > min_closing_) {
             closing = true;
             ttc = best_range / closing_speed;
@@ -174,7 +187,7 @@ private:
     report(msg->header, found, best_c, best_range, closing_speed, ttc, closing);
     last_stamp_ = stamp;
   }
-
+ // Crop point cloud to the region in front of the robot
   CloudT::Ptr cropROI(const CloudT::Ptr & in)
   {
     CloudT::Ptr a(new CloudT), b(new CloudT), c(new CloudT);
@@ -196,7 +209,7 @@ private:
     pass.filter(*c);
     return c;
   }
-
+// Print TTC information and visualize detected obstacle
   void report(const std_msgs::msg::Header & hdr, bool found,
               const Eigen::Vector3f & c, double range,
               double closing_speed, double ttc, bool closing = false)
@@ -289,3 +302,4 @@ int main(int argc, char ** argv)
   rclcpp::shutdown();
   return 0;
 }
+

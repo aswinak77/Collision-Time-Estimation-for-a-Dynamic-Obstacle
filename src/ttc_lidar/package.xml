@@ -4,7 +4,7 @@
   <name>ttc_lidar</name>
   <version>0.0.0</version>
   <description>TODO: Package description</description>
-  <maintainer email="aswin@example.com">Aswin Kumar M</maintainer>
+  <maintainer email="aswin@example.com">Aswin Krishna </maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
